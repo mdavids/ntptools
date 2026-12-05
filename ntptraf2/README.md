@@ -34,6 +34,16 @@ But remember to adapt it to you need first, for example:
 
 Instead of `tcpdump`, you can use `tshark` as well!
 
+Supported link-layer types are Ethernet (`EN10MB`), Linux cooked capture
+(`LINUX_SLL` and `LINUX_SLL2`) and raw IP (`RAW`), so capturing on all
+interfaces (tcpdump's "any" interface), or on sit and WireGuard tunnel
+interfaces, works too:
+```
+sudo tcpdump -i any -n "udp and port 123" --immediate-mode -U -s128 -w - 2> /dev/null | ./ntptraf2 -
+```
+Byte counters count IP bytes only (the link-layer header is not included),
+so the numbers are the same whatever the link-layer type of the capture.
+
 ## screenshot
 ![Alt text](/ntptraf2/screenshot2.png?raw=true "Screenshot")
 
