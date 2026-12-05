@@ -4,8 +4,10 @@
  * NTP Traffic Statistics 2
  ********************************************************
  * Program description:
- * Read captured ethernet packets using the pcap library,
+ * Read captured packets using the pcap library,
  * and then print out some NTP statistics.
+ * Supported link-layer types: Ethernet, Linux cooked (SLL and SLL2)
+ * and raw IP.
  ********************************************************
  * To compile: $ gcc -Wall -o ntptraf2 ntptraf2.c -l pcap -l ncurses
  * 
@@ -55,7 +57,7 @@ unsigned long long int ip_packet_counter = 0; // ipv4 packet number
 unsigned long long int ip_bytes_counter = 0; // ipv4 bytes total
 unsigned long long int ipv6_packet_counter = 0; // ipv6 packet number
 unsigned long long int ipv6_bytes_counter = 0; // ipv6 bytes total
-// TODO typical IPv4 is 90 and IPv6 is 110 (except for mode 6 and 7),
+// TODO typical IPv4 is 76 and IPv6 is 96 (except for mode 6 and 7),
 // so how useful is this avg counter??
 unsigned int ip_avg_bytes = 0; // ipv4 averege bytes/packet
 unsigned int ipv6_avg_bytes = 0; // ipv6 average bytes/packet
@@ -78,13 +80,14 @@ static volatile sig_atomic_t resizedwin = 0; // SIGWINCH handler flag
 float ip_percentage = 0.0; // percentage ipv4
 float ipv6_percentage = 0.0; // percentage ipv6
 float server_percentage = 0.0; // response percentage
-int headerLength = 0; // packet header length
+int headerLength = 0; // IP packet length (frame length minus link-layer header)
 int ip_bytes = 0; // headerLength in IPv4 case
 int ipv6_bytes = 0; // headerLength in IPv6 case
 pcap_t * handle;
 char pcap_filter[17] = "udp and port 123"; // filter string
 struct bpf_program comp_filter; // compiled filter
 uint16_t ethertype = 0;
+int linktype; // libpcap link-layer type (DLT_*)
 time_t starttime;
 time_t endtime;
 char time_start[26];
@@ -96,7 +99,7 @@ float bytes_sec = 0;
 int row, col;
 
 /* Defines */
-#define VERSION "0.0.2-20210804"
+#define VERSION "0.0.3-20261114"
 // https://semver.org/
 
 /* Main */
@@ -128,6 +131,29 @@ main(int argc, char * argv[]) {
   // if pcap file has errors
   if (handle == NULL) {
     printf("pcap file [%s] with error %s \n", fname, errbuf);
+    exit(EXIT_FAILURE);
+  }
+
+  // check the link-layer type, we only know how to skip a few of them
+  linktype = pcap_datalink(handle);
+  switch (linktype) {
+  case DLT_EN10MB:
+  case DLT_LINUX_SLL:
+#ifdef DLT_LINUX_SLL2
+  case DLT_LINUX_SLL2:
+#endif
+  case DLT_RAW:
+#ifdef DLT_IPV4
+  case DLT_IPV4:
+#endif
+#ifdef DLT_IPV6
+  case DLT_IPV6:
+#endif
+    break;
+  default:
+    printf("pcap file [%s] has unsupported link-layer type %d (%s) \n", fname,
+      linktype, pcap_datalink_val_to_name(linktype) ? pcap_datalink_val_to_name(linktype) : "unknown");
+    pcap_close(handle);
     exit(EXIT_FAILURE);
   }
 
@@ -255,29 +281,60 @@ handle_packet(u_char * args,
   const struct pcap_pkthdr * header,
     const u_char * packet) {
 
-  uint32_t i, capturelength;
+  uint32_t i, capturelength, l2len;
 
   /* get the capture length (not to be confused with len)
-   * due to our filter this will at least contain ethernet+ip+udp headers.
+   * due to our filter this will at least contain link-layer+ip+udp headers.
    * so, with too small snaplengths we wont end up here.
    */
   capturelength = header -> caplen;
 
-  //pointer to ethernet packet header
-  const struct ether_header * ethernet_header;
-
-  //get actual header length (not to be confused with caplen)
-  headerLength = header -> len;
-
   //increase packet counter -> packet number
   ++tot_packet_counter;
 
-  //define ethernet header
-  ethernet_header = (struct ether_header * )(packet);
+  // determine the link-layer header length and the protocol it carries
+  switch (linktype) {
+  case DLT_EN10MB:
+    l2len = 14; // ethertype in bytes 12-13
+    if (capturelength < l2len)
+      return;
+    ethertype = (packet[12] << 8) | packet[13];
+    break;
+  case DLT_LINUX_SLL:
+    l2len = 16; // protocol type in bytes 14-15
+    if (capturelength < l2len)
+      return;
+    ethertype = (packet[14] << 8) | packet[15];
+    break;
+#ifdef DLT_LINUX_SLL2
+  case DLT_LINUX_SLL2:
+    l2len = 20; // protocol type in bytes 0-1
+    if (capturelength < l2len)
+      return;
+    ethertype = (packet[0] << 8) | packet[1];
+    break;
+#endif
+  default:
+    // DLT_RAW, DLT_IPV4, DLT_IPV6: no link-layer header, look at the IP version
+    l2len = 0;
+    if (capturelength < 1)
+      return;
+    switch (packet[0] >> 4) {
+    case 4:
+      ethertype = ETHERTYPE_IP;
+      break;
+    case 6:
+      ethertype = ETHERTYPE_IPV6;
+      break;
+    default:
+      ethertype = 0;
+    }
+  }
+
+  // get the IP packet length (not to be confused with caplen)
+  headerLength = (header -> len > l2len) ? header -> len - l2len : 0;
 
   // now, it's time to determine the IP statistics
-  // (we use the ethernet header for it for no particular reason)
-  ethertype = ntohs(ethernet_header -> ether_type);
   switch (ethertype) {
     // https://www.iana.org/assignments/ieee-802-numbers/ieee-802-numbers.xhtml
     // https://github.com/wireshark/wireshark/blob/master/epan/etypes.h
@@ -299,30 +356,32 @@ handle_packet(u_char * args,
     break;
     // Other traffic
     // because of our built-in filter, we should not get here
-    // no default: needed
+  default:
+    return;
   }
 
   /* now it's time to determine the NTP statistics
    * we have a static built-in filter, so we won't double check for udp/123 here.
-   * and we know that we have at least ethernet+ip+udp headers, no checks needed.
    */
 
-  //skip ethernet header
-  packet += 14, capturelength -= 14;
+  //skip link-layer header
+  packet += l2len, capturelength -= l2len;
 
   //skip IP header
   switch (ethertype) {
   case ETHERTYPE_IP:
     i = (packet[0] & 0xf) * 4; // IPv4 can have options, let's examine header length field
-    packet += i, capturelength -= i;
-    ethertype = 0; // TODO needed?
     break;
-  case ETHERTYPE_IPV6:
-    packet += 40, capturelength -= 40; // IPv6 is fixed
-    ethertype = 0; // TODO needed?
+  default:
+    i = 40; // IPv6 is fixed
     break;
-    // no default: needed
   }
+  ethertype = 0; // TODO needed?
+
+  // make sure we have complete IP and UDP headers
+  if (capturelength < i + 8)
+    return;
+  packet += i, capturelength -= i;
 
   // skip UDP header
   packet += 8, capturelength -= 8;
@@ -372,9 +431,11 @@ handle_packet(u_char * args,
     /* Is it a KoD? */
     // leap indicator 3, stratum 0, RATE
     // see https://datatracker.ietf.org/doc/html/rfc5905#section-11.1 last paragraph! */
-    // fprintf(stderr, "for debuging: %X\n", ((uint32_t *)packet)[3]); // run as ./ntptraf2 ./kod.pcap 2>kanweg; more kanweg
-    // TODO: is this ok, or do we have a potential byte order issue?
-    if ((packet[0] & 0xc0) == 192 && (packet[1] == 0) && ((uint32_t * ) packet)[3] == 1163149650) //0x45544152 is 'RATE' in reverse order
+    // using memcmp avoids unaligned-access and byte-order issues
+    if ((packet[0] & 0xc0) == 0xc0 && // LI == 3
+      packet[1] == 0 && // stratum == 0
+      capturelength >= 16 && // enough bytes for the reference ID
+      memcmp(packet + 12, "RATE", 4) == 0) // reference ID 'RATE'
       ++kiss_rate_counter;
     break;
   case 6:

@@ -4,8 +4,10 @@
  * NTP Traffic Statistics 3
  ********************************************************
  * Program description:
- * Read captured ethernet packets using the pcap library,
+ * Read captured packets using the pcap library,
  * and then print out some NTP statistics.
+ * Supported link-layer types: Ethernet, Linux cooked (SLL and SLL2)
+ * and raw IP.
  ********************************************************
  * To compile: $ gcc -Wall -Wextra -o ntptraf3 ntptraf3.c -lpcap -lncurses -lm
  *
@@ -56,7 +58,7 @@
 #include <netinet/if_ether.h>
 
 /* Version — https://semver.org/ */
-#define VERSION "0.1.1-20260517"
+#define VERSION "0.1.2-20261114"
 
 /*
  * History graph: how many seconds of QPS history to keep.
@@ -129,6 +131,9 @@ static char    time_start[26];
 
 /* pcap handle — needed by signal handlers */
 static pcap_t *handle = NULL;
+
+/* libpcap link-layer type (DLT_*) of the capture */
+static int linktype;
 
 /*
  * Set to 1 when reading from a live tcpdump pipe (argv[1] == "-").
@@ -549,18 +554,51 @@ handle_packet(u_char *args,
 {
     (void)args;
 
-    uint32_t i, capturelength;
+    uint32_t i, capturelength, l2len;
     capturelength = header->caplen;
 
-    const struct ether_header *eth_hdr =
-        (const struct ether_header *)packet;
-
-    uint32_t headerLength = header->len;
     uint16_t ethertype;
 
     ++tot_packet_counter;
 
-    ethertype = ntohs(eth_hdr->ether_type);
+    /* Determine link-layer header length and the protocol it carries */
+    switch (linktype) {
+    case DLT_EN10MB:
+        l2len = 14;                 /* ethertype in bytes 12-13 */
+        if (capturelength < l2len)
+            return;
+        ethertype = (packet[12] << 8) | packet[13];
+        break;
+    case DLT_LINUX_SLL:
+        l2len = 16;                 /* protocol type in bytes 14-15 */
+        if (capturelength < l2len)
+            return;
+        ethertype = (packet[14] << 8) | packet[15];
+        break;
+#ifdef DLT_LINUX_SLL2
+    case DLT_LINUX_SLL2:
+        l2len = 20;                 /* protocol type in bytes 0-1 */
+        if (capturelength < l2len)
+            return;
+        ethertype = (packet[0] << 8) | packet[1];
+        break;
+#endif
+    default:
+        /* DLT_RAW, DLT_IPV4, DLT_IPV6: no header, use the IP version */
+        l2len = 0;
+        if (capturelength < 1)
+            return;
+        switch (packet[0] >> 4) {
+        case 4:  ethertype = ETHERTYPE_IP;   break;
+        case 6:  ethertype = ETHERTYPE_IPV6; break;
+        default: ethertype = 0;              break;
+        }
+        break;
+    }
+
+    /* Count IP bytes only, so all link-layer types report the same sizes */
+    uint32_t headerLength = (header->len > l2len) ? header->len - l2len : 0;
+
     switch (ethertype) {
     case ETHERTYPE_IP:
         ip_bytes_counter  += headerLength;
@@ -574,28 +612,24 @@ handle_packet(u_char *args,
         break;
     default:
         /* BPF filter should prevent arriving here */
-        break;
+        return;
     }
 
-    /* Skip Ethernet header (14 bytes) */
-    packet       += 14;
-    capturelength -= 14;
+    /* Skip link-layer header */
+    packet       += l2len;
+    capturelength -= l2len;
 
     /* Skip IP header */
-    switch (ethertype) {
-    case ETHERTYPE_IP:
-        i = (packet[0] & 0xf) * 4; /* variable IPv4 header length */
-        packet       += i;
-        capturelength -= i;
-        break;
-    case ETHERTYPE_IPV6:
-        packet       += 40;         /* fixed IPv6 header */
-        capturelength -= 40;
-        break;
-    default:
-        break;
-    }
-    ethertype = 0;
+    if (ethertype == ETHERTYPE_IP)
+        i = (packet[0] & 0xf) * 4;  /* variable IPv4 header length */
+    else
+        i = 40;                     /* fixed IPv6 header */
+
+    /* Make sure IP and UDP headers are complete */
+    if (capturelength < i + 8)
+        return;
+    packet       += i;
+    capturelength -= i;
 
     /* Skip UDP header (8 bytes) */
     packet       += 8;
@@ -747,6 +781,31 @@ main(int argc, char *argv[])
     if (handle == NULL) {
         printf("Cannot open pcap source [%s]: %s\n", fname, errbuf);
         exit(EXIT_FAILURE);
+    }
+
+    /* Only a few link-layer types are understood by handle_packet() */
+    linktype = pcap_datalink(handle);
+    switch (linktype) {
+    case DLT_EN10MB:
+    case DLT_LINUX_SLL:
+#ifdef DLT_LINUX_SLL2
+    case DLT_LINUX_SLL2:
+#endif
+    case DLT_RAW:
+#ifdef DLT_IPV4
+    case DLT_IPV4:
+#endif
+#ifdef DLT_IPV6
+    case DLT_IPV6:
+#endif
+        break;
+    default: {
+        const char *name = pcap_datalink_val_to_name(linktype);
+        printf("Unsupported link-layer type %d (%s) in [%s]\n",
+               linktype, name ? name : "unknown", fname);
+        pcap_close(handle);
+        exit(EXIT_FAILURE);
+    }
     }
 
     if (pcap_compile(handle, &comp_filter, pcap_filter, 1,
